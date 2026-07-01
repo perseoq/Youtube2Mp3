@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""vids - YouTube Playlist Downloader con TUI en vivo."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    from rich.align import Align
+    from rich.box import DOUBLE, HEAVY, MINIMAL, ROUNDED
+    from rich.console import Console, Group
+    from rich.layout import Layout
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+except ImportError:
+    print("ERROR: falta la librería 'rich'. Instala con:  pip install rich")
+    sys.exit(1)
+
+
+PRIMARY = "cyan"
+ACCENT = "magenta"
+SECONDARY = "deep_sky_blue3"
+SUCCESS = "spring_green3"
+ERROR_C = "red1"
+WARNING = "gold1"
+DIM = "grey58"
+BRIGHT = "white"
+
+QUALITY_LEVELS = [0, 5, 10]
+QUALITY_LABELS = {0: 'mejor (q0)', 5: 'media (q5)', 10: 'baja (q10)'}
+
+
+HELPER_SCRIPT = r"""#!/bin/bash
+file="$1"
+dest="$2"
+registry="$3"
+pending="$4"
+playlist_id="$5"
+basename=$(basename "$file")
+video_id="${basename%.*}"
+[ ! -f "$pending" ] && exit 0
+line=$(grep -m1 "^${video_id}|" "$pending" 2>/dev/null || true)
+[ -z "$line" ] && exit 0
+number=$(echo "$line" | cut -d'|' -f2)
+title=$(ffprobe -v quiet -show_entries format_tags=title -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null | head -1)
+[ -z "$title" ] && title="$video_id"
+title=$(echo "$title" | tr '/\\:*?"<>|' '_')
+final_name="${dest}/${number} - ${title}.mp3"
+if [ -f "$final_name" ]; then
+    rm -f "$file"
+    if ! grep -qP "^${number}\t${video_id}\t" "$registry" 2>/dev/null; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$number" "$video_id" "$playlist_id" "$title" "$(date +%s)" >> "$registry"
+    fi
+else
+    mv "$file" "$final_name" 2>/dev/null || true
+    if [ -f "$final_name" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$number" "$video_id" "$playlist_id" "$title" "$(date +%s)" >> "$registry"
+    fi
+fi
+grep -v "^${video_id}|" "$pending" > "${pending}.tmp" 2>/dev/null || true
+mv -f "${pending}.tmp" "$pending" 2>/dev/null || true
+"""
+
+
+@dataclass
+class State:
+    playlist_url: str = ""
+    dest: Path = field(default_factory=Path)
+    playlist_id: str = ""
+    total_videos: int = 0
+    in_queue: int = 0
+    skipped: int = 0
+    done: int = 0
+    failed: int = 0
+    start_time: float = 0.0
+    cur_num: int = 0
+    cur_id: str = ""
+    cur_title: str = ""
+    cur_pct: float = 0.0
+    cur_speed: str = ""
+    cur_eta: str = ""
+    cur_size: str = ""
+    cur_status: str = "Iniciando"
+    recent: deque = field(default_factory=lambda: deque(maxlen=10))
+    log_path: str = ""
+    before_count: int = 0
+    after_count: int = 0
+    attempt: int = 0
+    max_attempts: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def is_youtube_url(url: str) -> bool:
+    return bool(re.match(r'^https?://(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com)/', url))
+
+
+def detect_playlist_id(url: str) -> str:
+    m = re.search(r'list=([^&]+)', url)
+    return m.group(1) if m else ""
+
+
+def has_tool(name: str) -> bool:
+    return subprocess.run(['which', name], capture_output=True).returncode == 0
+
+
+def get_video_ids(url: str) -> list:
+    args = ['yt-dlp', '--flat-playlist', '--print', '%(id)s', '--ignore-errors',
+            '--extractor-args', 'youtube:player_client=default']
+    if has_tool('node'):
+        args[2:2] = ['--js-runtimes', 'node']
+    if firefox_profile_exists():
+        args[2:2] = ['--cookies-from-browser', 'firefox']
+    args.append(url)
+    proc = subprocess.run(args, capture_output=True, text=True)
+    return [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+
+
+def get_playlist_count(url: str) -> int:
+    args = ['yt-dlp', '--flat-playlist', '--dump-json', '--ignore-errors',
+            '--extractor-args', 'youtube:player_client=default', url]
+    if has_tool('node'):
+        args[2:2] = ['--js-runtimes', 'node']
+    if firefox_profile_exists():
+        args[2:2] = ['--cookies-from-browser', 'firefox']
+    proc = subprocess.run(args, capture_output=True, text=True)
+    for line in proc.stdout.splitlines():
+        m = re.search(r'"playlist_count":\s*(\d+)', line)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def firefox_profile_exists() -> bool:
+    candidates = [
+        Path.home() / '.mozilla' / 'firefox',
+        Path.home() / '.config' / 'mozilla' / 'firefox',
+    ]
+    for d in candidates:
+        if d.exists() and (d / 'profiles.ini').exists():
+            return True
+    return has_tool('firefox')
+
+
+def read_archive(archive: Path) -> set:
+    if not archive.exists():
+        return set()
+    out = set()
+    for l in archive.read_text().splitlines():
+        l = l.strip()
+        if not l:
+            continue
+        parts = l.split(maxsplit=1)
+        out.add(parts[1] if len(parts) == 2 else parts[0])
+    return out
+
+
+def write_archive(archive: Path, ids: set):
+    archive.write_text('\n'.join(sorted(ids)) + ('\n' if ids else ''))
+
+
+def read_registry(registry: Path) -> list:
+    if not registry.exists():
+        return []
+    out = []
+    for line in registry.read_text().splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 4:
+            out.append(parts)
+    return out
+
+
+def assign_numbers(registry: Path, count: int) -> list:
+    used, max_n = set(), 0
+    for parts in read_registry(registry):
+        try:
+            n = int(parts[0])
+            used.add(n)
+            max_n = max(max_n, n)
+        except (ValueError, IndexError):
+            pass
+    result = []
+    if used:
+        for i in range(min(used), max_n + 1):
+            if i not in used and len(result) < count:
+                result.append(i)
+    nxt = max_n + 1 if max_n else 1
+    while len(result) < count:
+        result.append(nxt)
+        nxt += 1
+    return result
+
+
+def get_default_music_dir() -> Path:
+    for d in ["Música", "Music", "música", "music"]:
+        p = Path.home() / d
+        if p.exists():
+            return p
+    return Path.home() / "Music"
+
+
+def ask(console: Console, prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    while True:
+        try:
+            if not sys.stdin.isatty():
+                sys.stdout.write(f"{prompt}{suffix}: ")
+                sys.stdout.flush()
+                val = input().strip()
+            else:
+                val = console.input(
+                    f"[{WARNING}]{prompt}[/{WARNING}]{suffix}: ", markup=False
+                ).strip()
+        except EOFError:
+            console.print(f"\n[{ERROR_C}]Cancelado.[/{ERROR_C}]")
+            sys.exit(130)
+        if not val and default:
+            val = default
+        if val:
+            return val
+        console.print(f"[{ERROR_C}]✗ El valor no puede estar vacío.[/{ERROR_C}]")
+
+
+def verify_files(dest: Path, registry: Path, archive: Path) -> set:
+    archived = read_archive(archive)
+    missing = 0
+    for parts in read_registry(registry):
+        if len(parts) < 4:
+            continue
+        num, vid_id, _, title, *_ = parts
+        if vid_id not in archived:
+            continue
+        if not (dest / f"{num} - {title}.mp3").exists():
+            archived.discard(vid_id)
+            missing += 1
+    if missing:
+        console = Console()
+        console.print(f"  [{WARNING}]⚠ {missing} archivo(s) desaparecido(s) → se re-descargarán[/{WARNING}]")
+    return archived
+
+
+def make_layout() -> Layout:
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=5),
+        Layout(name="body"),
+        Layout(name="footer", size=3),
+    )
+    layout["body"].split_row(
+        Layout(name="left", ratio=1),
+        Layout(name="right", ratio=1),
+    )
+    layout["left"].split_column(
+        Layout(name="current", ratio=2),
+        Layout(name="stats", ratio=1),
+    )
+    layout["right"].split_column(
+        Layout(name="recent", ratio=2),
+        Layout(name="progress", ratio=1),
+    )
+    return layout
+
+
+def render_header(state: State) -> Panel:
+    elapsed = int(time.time() - state.start_time) if state.start_time else 0
+    title = Text()
+    title.append(" 🎬  YOUTUBE PLAYLIST DOWNLOADER ", style=f"bold {BRIGHT}")
+    title.append("  v2.0 ", style=f"italic {DIM}")
+    sub = Text("Re-descarga faltantes · Sin duplicados · TUI en vivo", style=DIM)
+    info = Table.grid(expand=True, padding=(0, 1))
+    info.add_column(justify="left", ratio=2, no_wrap=True, overflow="ellipsis")
+    info.add_column(justify="right", ratio=1, no_wrap=True, overflow="ellipsis")
+    url = state.playlist_url
+    info.add_row(
+        Text.assemble(("🌐  ", DIM), (url, BRIGHT), no_wrap=True, overflow="ellipsis"),
+        Text.assemble(("📁  ", DIM), (str(state.dest), BRIGHT), no_wrap=True, overflow="ellipsis"),
+    )
+    info.add_row(
+        Text.assemble(("⏱   ", DIM), (f"{elapsed//60:02d}:{elapsed%60:02d}", f"bold {WARNING}")),
+        Text.assemble(("📋  ", DIM), (f"id={state.playlist_id or '?'}", DIM)),
+    )
+    return Panel(Group(Align.center(title), Align.center(sub), info),
+                 box=DOUBLE, border_style=PRIMARY, padding=(0, 1))
+
+
+def render_current(state: State, width: int = 40) -> Panel:
+    with state.lock:
+        title = state.cur_title or "Esperando..."
+        num = state.cur_num
+        vid_id = state.cur_id
+        pct = state.cur_pct
+        size = state.cur_size
+        speed = state.cur_speed
+        eta = state.cur_eta
+        status = state.cur_status
+        attempt = state.attempt
+        max_attempts = state.max_attempts
+
+    status_text = Text()
+    if status == "downloading":
+        status_text.append("⬇   DESCARGANDO", style=f"bold {PRIMARY}")
+    elif status == "converting":
+        status_text.append("🔄   CONVIRTIENDO A MP3", style=f"bold {ACCENT}")
+    elif status == "done":
+        status_text.append("✓   COMPLETADO", style=f"bold {SUCCESS}")
+    elif status == "error":
+        status_text.append("✗   ERROR", style=f"bold {ERROR_C}")
+    else:
+        status_text.append(f"   {status.upper()}", style=DIM)
+
+    if attempt and max_attempts and attempt > 1:
+        qkey = 5 if attempt == 2 else 10 if attempt == 3 else 0
+        status_text.append(f"   ·   Pasada {attempt}/{max_attempts} (q{qkey})",
+                           style=f"bold {WARNING if attempt == 2 else ERROR_C}")
+
+    title_text = Text(no_wrap=True, overflow="ellipsis")
+    if num > 0:
+        title_text.append(f"#{num:03d}  ", style=f"bold {ACCENT}")
+    if vid_id:
+        title_text.append(f"{vid_id}  ", style=DIM)
+        title_text.append("·  ", style=DIM)
+    title_text.append(title, style=f"bold {BRIGHT}")
+
+    inner = max(10, width - 4)
+    bar_width = max(10, inner - len(f"{pct:5.1f}%  ") - len("  ") - len(size or "—"))
+    filled = max(0, min(bar_width, int(bar_width * pct / 100)))
+    empty = bar_width - filled
+    bar = Text()
+    if pct >= 100:
+        bar.append("█" * bar_width, style=SUCCESS)
+    else:
+        bar.append("█" * filled, style=SUCCESS)
+        bar.append("░" * empty, style=DIM)
+
+    progress_line = Text(no_wrap=True, overflow="ellipsis")
+    progress_line.append(f"{pct:5.1f}%  ", style=f"bold {BRIGHT}")
+    progress_line.append(bar)
+    progress_line.append("  ")
+    progress_line.append(size or "—", style=BRIGHT)
+
+    stats_line = Text(no_wrap=True, overflow="ellipsis")
+    stats_line.append("↓ ", style=DIM)
+    stats_line.append(speed or "—", style=SUCCESS)
+    stats_line.append("    ")
+    stats_line.append("⏳ ", style=DIM)
+    stats_line.append(eta or "—", style=WARNING)
+
+    return Panel(Group(status_text, Text(""), title_text, Text(""),
+                       progress_line, stats_line),
+                 title="[bold]Descargando ahora[/bold]",
+                 box=HEAVY, border_style=PRIMARY, padding=(0, 1))
+
+
+def render_stats(state: State) -> Panel:
+    with state.lock:
+        done, failed, total, queue, skipped = (
+            state.done, state.failed, state.total_videos, state.in_queue, state.skipped)
+        start = state.start_time
+    elapsed = int(time.time() - start) if start else 0
+    vel = done * 60 // elapsed if elapsed > 0 else 0
+    remaining = max(0, queue - done - failed)
+
+    grid = Table.grid(expand=True, padding=(0, 2))
+    grid.add_column(justify="left", ratio=1)
+    grid.add_column(justify="left", ratio=1)
+    grid.add_row(
+        Text.assemble(("Playlist:  ", DIM), (str(total), BRIGHT)),
+        Text.assemble(("En cola:   ", DIM), (str(queue), f"bold {WARNING}")),
+    )
+    grid.add_row(
+        Text.assemble(("✓ Exitosos: ", SUCCESS), (str(done), f"bold {SUCCESS}")),
+        Text.assemble(("✗ Fallidos: ", ERROR_C), (str(failed), f"bold {ERROR_C}")),
+    )
+    grid.add_row(
+        Text.assemble(("Saltados:  ", DIM), (str(skipped), PRIMARY)),
+        Text.assemble(("Restantes: ", DIM), (str(remaining), f"bold {ACCENT}")),
+    )
+    grid.add_row(
+        Text.assemble(("Velocidad: ", DIM), (f"{vel}/min", BRIGHT)),
+        Text.assemble(("Tiempo:    ", DIM), (f"{elapsed//60:02d}:{elapsed%60:02d}", f"bold {WARNING}")),
+    )
+    return Panel(grid, title="[bold]Estadísticas[/bold]",
+                 box=ROUNDED, border_style=ACCENT, padding=(0, 1))
+
+
+def render_recent(state: State) -> Panel:
+    with state.lock:
+        recent = list(state.recent)
+    table = Table.grid(padding=(0, 1), expand=True)
+    table.add_column(width=3, justify="center")
+    table.add_column(width=8, justify="right", no_wrap=True)
+    table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    if not recent:
+        table.add_row(Text("·", style=DIM), Text("—", style=DIM),
+                      Text("Esperando...", style=DIM))
+    else:
+        for status, num, title in recent:
+            if status == "OK":
+                icon = Text("✓", style=f"bold {SUCCESS}")
+                t_style = BRIGHT
+            else:
+                icon = Text("✗", style=f"bold {ERROR_C}")
+                t_style = ERROR_C
+            num_t = Text(f"#{num:03d}" if num else "—", style=DIM)
+            table.add_row(icon, num_t, Text(title or "", style=t_style))
+    return Panel(table, title="[bold]Recientes[/bold]",
+                 box=ROUNDED, border_style=SECONDARY, padding=(0, 1))
+
+
+def render_progress(state: State, width: int = 40) -> Panel:
+    with state.lock:
+        done, failed, queue, start = state.done, state.failed, state.in_queue, state.start_time
+    processed = done + failed
+    total = queue
+    pct = processed * 100 / total if total > 0 else 0
+    elapsed = int(time.time() - start) if start else 0
+
+    inner = max(10, width - 4)
+    counter = f"  {processed}/{total}"
+    bar_width = max(10, inner - len(f"{pct:5.1f}%  ") - len(counter))
+    filled = max(0, min(bar_width, int(bar_width * pct / 100)))
+    empty = bar_width - filled
+    bar = Text()
+    if pct >= 100:
+        bar.append("█" * bar_width, style=SUCCESS)
+    else:
+        bar.append("█" * filled, style=SUCCESS)
+        bar.append("░" * empty, style=DIM)
+
+    eta_text = "calculando..."
+    if done > 3 and processed < total:
+        eta_s = min(86400, (total - processed) * elapsed // done)
+        eta_text = f"{eta_s//3600:02d}:{eta_s//60%60:02d}:{eta_s%60:02d}"
+    elif total > 0 and processed >= total:
+        eta_text = "✓ completado"
+
+    pct_text = Text(no_wrap=True, overflow="ellipsis")
+    pct_text.append(f"{pct:5.1f}%  ", style=f"bold {BRIGHT}")
+    pct_text.append(bar)
+    pct_text.append(counter, style=DIM)
+
+    eta_line = Text(no_wrap=True, overflow="ellipsis")
+    eta_line.append("ETA:  ", style=DIM)
+    eta_line.append(eta_text, style=f"bold {WARNING}")
+
+    return Panel(Group(pct_text, Text(""), eta_line),
+                 title="[bold]Progreso total[/bold]",
+                 box=HEAVY, border_style=SUCCESS, padding=(0, 1))
+
+
+def render_footer(state: State) -> Panel:
+    text = Text()
+    text.append("Ctrl+C", style=f"bold {ERROR_C}")
+    text.append("  para cancelar  ·  ", style=DIM)
+    text.append("log: ", style=DIM)
+    text.append(state.log_path, style=DIM)
+    return Panel(Align.center(text), box=MINIMAL, border_style=DIM, padding=(0, 0))
+
+
+def render_state(state: State, console: Console = None) -> Layout:
+    layout = make_layout()
+    try:
+        if console is not None:
+            w = console.width
+        else:
+            w = shutil.get_terminal_size((100, 30)).columns
+    except Exception:
+        w = 100
+    if not w or w < 40:
+        w = 100
+    col_w = max(20, (w - 6) // 2)
+    layout["header"].update(render_header(state))
+    layout["left"]["current"].update(render_current(state, col_w))
+    layout["left"]["stats"].update(render_stats(state))
+    layout["right"]["recent"].update(render_recent(state))
+    layout["right"]["progress"].update(render_progress(state, col_w))
+    layout["footer"].update(render_footer(state))
+    return layout
+
+
+def parse_line(line: str, state: State):
+    line = line.rstrip()
+    if not line:
+        return
+    m = re.search(r'\[download\]\s+(\d+\.?\d*)%\s+(?:of\s+(\S+))?\s*(?:at\s+(\S+)(?:/s)?)?\s*(?:ETA\s+(\S+))?', line)
+    if m and 'Destination' not in line:
+        with state.lock:
+            try:
+                if m.group(1):
+                    state.cur_pct = float(m.group(1))
+            except ValueError:
+                pass
+            if m.group(2):
+                state.cur_size = m.group(2)
+            if m.group(3):
+                sp = m.group(3)
+                state.cur_speed = sp if sp.endswith('/s') else f"{sp}/s"
+            if m.group(4):
+                state.cur_eta = m.group(4)
+            state.cur_status = "downloading"
+        return
+    if 'ExtractAudio' in line:
+        with state.lock:
+            state.cur_status = "converting"
+            state.cur_pct = 99.0
+        return
+    if '[ffmpeg]' in line:
+        with state.lock:
+            state.cur_status = "converting"
+        return
+    if re.search(r'Destination:\s+.+\.mp3', line):
+        with state.lock:
+            state.cur_status = "done"
+        return
+    if 'ERROR' in line:
+        m = re.search(r'ERROR:\s*(.+)', line)
+        err = (m.group(1)[:60] if m else "Error desconocido").strip()
+        with state.lock:
+            state.recent.append(("FAIL", state.cur_num, err))
+            state.failed += 1
+            state.cur_status = "error"
+        return
+
+
+def poll_files(state: State, before_file: Path, after_file: Path):
+    for path, attr_count, attr_update in [
+        (before_file, 'before_count', _update_before),
+        (after_file, 'after_count', _update_after),
+    ]:
+        if not path.exists():
+            continue
+        try:
+            with open(path) as f:
+                lines = f.readlines()
+        except Exception:
+            continue
+        new_count = len(lines)
+        prev = getattr(state, attr_count)
+        if new_count > prev:
+            for line in lines[prev:new_count]:
+                line = line.strip()
+                attr_update(state, line)
+            setattr(state, attr_count, new_count)
+
+
+def _update_before(state: State, line: str):
+    m = re.match(r'(\d+)\|([^|]+)\|(.+)', line)
+    if not m:
+        return
+    try:
+        num = int(m.group(1))
+    except ValueError:
+        return
+    with state.lock:
+        state.cur_num = num
+        state.cur_id = m.group(2)
+        state.cur_title = m.group(3)
+        state.cur_pct = 0.0
+        state.cur_speed = ""
+        state.cur_eta = ""
+        state.cur_size = ""
+        state.cur_status = "Iniciando"
+
+
+def _update_after(state: State, line: str):
+    m = re.match(r'(\d+)\|([^|]+)\|(.+)', line)
+    if not m:
+        return
+    try:
+        num = int(m.group(1))
+    except ValueError:
+        return
+    title = m.group(3)
+    with state.lock:
+        state.recent.append(("OK", num, title))
+        state.done += 1
+        state.cur_pct = 100.0
+        state.cur_status = "done"
+
+
+def write_helper_script() -> Path:
+    p = Path('/tmp') / f'yt_helper_{os.getpid()}.sh'
+    p.write_text(HELPER_SCRIPT)
+    p.chmod(0o755)
+    return p
+
+
+def get_pending_ids(pending: Path) -> list:
+    if not pending.exists():
+        return []
+    ids = []
+    for line in pending.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        ids.append(line.split('|', 1)[0])
+    return ids
+
+
+def cleanup_staging(staging: Path, ids: list):
+    for vid_id in ids:
+        for f in staging.glob(f'{vid_id}.*'):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
+
+def build_download_args(state, before_file, after_file, helper, archive, registry, pending, staging, quality):
+    args = [
+        'yt-dlp',
+        '--ignore-errors',
+        '--no-abort-on-error',
+        '--js-runtimes', 'node',
+        '--playlist-end', '999999',
+        '--extract-audio',
+        '--audio-format', 'mp3',
+        '--audio-quality', str(quality),
+        '--embed-thumbnail',
+        '--add-metadata',
+        '--download-archive', str(archive),
+        '--output', f'{staging}/%(id)s.%(ext)s',
+        '--geo-bypass',
+        '--force-overwrites',
+        '--no-mtime',
+        '--no-playlist-reverse',
+        '--retries', '3',
+        '--continue',
+        '--newline',
+        '--no-colors',
+        '--print-to-file', f'before_video:%(playlist_index)s|%(id)s|%(title)s', str(before_file),
+        '--print-to-file', f'after_video:%(playlist_index)s|%(id)s|%(title)s', str(after_file),
+        '--exec', f'after_move:{helper} {{}} {state.dest} {registry} {pending} {state.playlist_id}',
+    ]
+    if firefox_profile_exists():
+        args[3:3] = ['--cookies-from-browser', 'firefox']
+    args.append(state.playlist_url)
+    return args
+
+
+def run_download(state: State, before_file: Path, after_file: Path, helper: Path,
+                 archive: Path, registry: Path, pending: Path, staging: Path) -> int:
+    before_file.write_text('')
+    after_file.write_text('')
+
+    last_exit = 0
+    for pass_idx, quality in enumerate(QUALITY_LEVELS):
+        pending_ids = get_pending_ids(pending)
+        if not pending_ids:
+            break
+
+        with state.lock:
+            state.attempt = pass_idx + 1
+            state.max_attempts = len(QUALITY_LEVELS)
+
+        if pass_idx > 0:
+            cleanup_staging(staging, pending_ids)
+            with state.lock:
+                state.recent.appendleft(
+                    ("FAIL", 0, f"↻ Reintentando {len(pending_ids)} videos en calidad {QUALITY_LABELS[quality]}")
+                )
+
+        args = build_download_args(state, before_file, after_file, helper,
+                                   archive, registry, pending, staging, quality)
+
+        with open(state.log_path, 'a') as logf:
+            if pass_idx > 0:
+                logf.write(f"\n\n--- Pasada {pass_idx + 1}/{len(QUALITY_LEVELS)} (calidad {quality}) ---\n\n")
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, bufsize=1)
+            try:
+                for line in iter(proc.stdout.readline, ''):
+                    logf.write(line)
+                    logf.flush()
+                    parse_line(line, state)
+                proc.wait()
+            except KeyboardInterrupt:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise
+            last_exit = proc.returncode
+
+    return last_exit
+
+
+def main():
+    console = Console()
+    console.print()
+    title = Text(" 🎬  YOUTUBE PLAYLIST DOWNLOADER ", style=f"bold {PRIMARY} on black")
+    console.print(Align.center(title))
+    console.print()
+
+    while True:
+        url = ask(console, "🌐  URL de la playlist")
+        if is_youtube_url(url):
+            break
+        console.print(f"[{ERROR_C}]✗ URL no parece ser de YouTube.[/{ERROR_C}]")
+
+    default_dest = str(get_default_music_dir())
+    dest_str = ask(console, "📁  Carpeta destino", default_dest)
+    dest = Path(dest_str).expanduser()
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        console.print(f"[{ERROR_C}]No se pudo crear la carpeta: {e}[/{ERROR_C}]")
+        return 1
+
+    with console.status(f"[{PRIMARY}]Obteniendo información de la playlist...[/{PRIMARY}]"):
+        try:
+            all_ids = get_video_ids(url)
+            total_videos = get_playlist_count(url) or len(all_ids)
+        except Exception as e:
+            console.print(f"[{ERROR_C}]Error: {e}[/{ERROR_C}]")
+            return 1
+
+    if not all_ids:
+        console.print(f"[{ERROR_C}]No se pudo obtener la playlist.[/{ERROR_C}]")
+        return 1
+
+    if total_videos > len(all_ids) + 5 and not firefox_profile_exists():
+        console.print(f"[{WARNING}]⚠ La playlist tiene {total_videos} videos pero solo se pudieron obtener {len(all_ids)}.[/{WARNING}]")
+        console.print(f"[{WARNING}]  Logueate en Firefox para descargar la playlist completa.[/{WARNING}]")
+        console.print()
+
+    list_id = detect_playlist_id(url)
+    if list_id in ('LL', 'WL', 'LM'):
+        suffix = {'LL': 'Liked videos', 'WL': 'Watch Later', 'LM': 'Liked Music'}[list_id]
+        console.print(f"[{WARNING}]⚠ Playlist especial: {suffix} (limitada a ~100 sin login)[/{WARNING}]")
+        console.print()
+
+    playlist_id = list_id
+    archive = dest / '.archive'
+    registry = dest / '.registry'
+    pending = dest / '.pending'
+    staging = dest / '.staging'
+
+    archive.touch(exist_ok=True)
+    registry.touch(exist_ok=True)
+    pending.unlink(missing_ok=True)
+    pending.touch()
+    if staging.exists():
+        for f in staging.iterdir():
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    staging.mkdir(exist_ok=True)
+
+    archived = verify_files(dest, registry, archive)
+    write_archive(archive, archived)
+
+    new_ids = [i for i in all_ids if i not in archived]
+    skipped = len(all_ids) - len(new_ids)
+
+    summary = Table.grid(padding=(0, 2))
+    summary.add_column(justify="right", style=DIM)
+    summary.add_column(justify="left", style=BRIGHT)
+    summary.add_row("Total en playlist:", str(total_videos))
+    summary.add_row("Nuevos:", f"[{SUCCESS}]{len(new_ids)}[/{SUCCESS}]")
+    summary.add_row("Ya descargados:", f"[{PRIMARY}]{skipped}[/{PRIMARY}]")
+    console.print(summary)
+    console.print()
+
+    if not new_ids:
+        console.print(f"[{SUCCESS}]✓ Todo ya está descargado![/{SUCCESS}]")
+        return 0
+
+    numbers = assign_numbers(registry, len(new_ids))
+    with open(pending, 'w') as f:
+        for vid_id, num in zip(new_ids, numbers):
+            f.write(f"{vid_id}|{num}\n")
+
+    if not ask(console, "¿Comenzar descarga? [s/N]", "n").strip().lower().startswith('s'):
+        console.print(f"[{ERROR_C}]Cancelado.[/{ERROR_C}]")
+        return 0
+
+    state = State(
+        playlist_url=url,
+        dest=dest,
+        playlist_id=playlist_id,
+        total_videos=total_videos,
+        in_queue=len(new_ids),
+        skipped=skipped,
+        start_time=time.time(),
+        log_path=f'/tmp/yt_log_{os.getpid()}.txt',
+    )
+
+    before_file = Path(f'/tmp/yt_before_{os.getpid()}.txt')
+    after_file = Path(f'/tmp/yt_after_{os.getpid()}.txt')
+    before_file.write_text('')
+    after_file.write_text('')
+    helper = write_helper_script()
+
+    try:
+        with Live(render_state(state, console), refresh_per_second=10, screen=True, console=console) as live:
+            stop_event = threading.Event()
+
+            def tui_loop():
+                while not stop_event.is_set():
+                    poll_files(state, before_file, after_file)
+                    live.update(render_state(state, console))
+                    time.sleep(0.1)
+
+            tui_thread = threading.Thread(target=tui_loop, daemon=True)
+            tui_thread.start()
+            try:
+                run_download(state, before_file, after_file, helper, archive, registry, pending, staging)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                stop_event.set()
+                tui_thread.join(timeout=2)
+            time.sleep(0.5)
+            poll_files(state, before_file, after_file)
+            live.update(render_state(state, console))
+    finally:
+        for p in [helper, before_file, after_file]:
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+    console.print()
+    border = "═" * 60
+    console.print(f"[{SUCCESS}]{border}[/{SUCCESS}]")
+    console.print(f"[bold {SUCCESS}]  ✓   DESCARGA COMPLETADA[/bold {SUCCESS}]")
+    console.print(f"[{SUCCESS}]{border}[/{SUCCESS}]")
+    console.print()
+    final_count = len(list(dest.glob('*.mp3')))
+    console.print(f"  [{PRIMARY}]Destino:[/{PRIMARY}]      {dest}")
+    console.print(f"  [{PRIMARY}]Archivos .mp3:[/{PRIMARY}]  [{BRIGHT} bold]{final_count}[/{BRIGHT} bold]")
+    console.print(f"  [{SUCCESS}]✓ Exitosos:[/{SUCCESS}]   {state.done}")
+    console.print(f"  [{ERROR_C}]✗ Fallidos:[/{ERROR_C}]   {state.failed}")
+    console.print(f"  [{DIM}]Log: {state.log_path}[/{DIM}]")
+
+    pending_left = 0
+    if pending.exists() and pending.stat().st_size > 0:
+        pending_left = sum(1 for _ in pending.open())
+    if pending_left > 0:
+        console.print(f"  [{WARNING}]⚠ {pending_left} video(s) sin asignar — reintentá la misma URL[/{WARNING}]")
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        Console().print(f"\n[{ERROR_C}]Cancelado.[/{ERROR_C}]")
+        sys.exit(130)
